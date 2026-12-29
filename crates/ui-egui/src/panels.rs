@@ -27,6 +27,7 @@ pub mod home;
 pub mod import_mode;
 pub mod info;
 pub(crate) mod info_dialogs;
+pub(crate) mod insta360;
 pub mod interchange_export;
 pub mod keyboard;
 pub(crate) mod labels;
@@ -58,6 +59,7 @@ pub(crate) mod project_settings;
 pub mod project_views;
 pub(crate) mod recovery;
 pub mod reference;
+pub mod reframe;
 pub mod remix;
 pub(crate) mod save_prompts;
 pub mod scopes;
@@ -80,6 +82,7 @@ pub mod transform_handles;
 pub mod transition_controls;
 pub mod trim_monitor;
 pub mod tts;
+pub(crate) mod view360_tool;
 pub mod voiceover;
 pub mod workspaces;
 
@@ -254,6 +257,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: egui:
         PanelKind::Progress => events::progress(app, ui, rect),
         PanelKind::ReferenceMonitor => reference::show(app, ui, rect),
         PanelKind::Text => text::show(app, ui, rect),
+        PanelKind::Reframe => reframe::show(app, ui, rect),
         PanelKind::Script => script::show(app, ui, rect),
         PanelKind::EssentialSound => essential_sound::show(app, ui),
         PanelKind::TextToSpeech => tts::show(app, ui),

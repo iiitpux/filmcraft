@@ -11,6 +11,7 @@
 
 use filmcraft_color::{hsl_to_rgb, linear_to_srgb, luma709, rgb_to_hsl};
 use filmcraft_geom::Affine;
+use filmcraft_media::insta360;
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
@@ -218,6 +219,37 @@ pub enum FxOp {
         vfeather: f32,
         aspect: f32,
         gpu_capable: bool,
+    },
+    /// Insta360 reprojection: the source picture re-sampled through the pose into the same
+    /// frame — the view's own [`insta360::ViewMode`]: a flat perspective view, the sphere
+    /// unwrapped equirectangularly, or the planet views. Built from the item's
+    /// interpretation, never from `eval`; the reference math is
+    /// [`filmcraft_media::insta360::fused_uv`], which the shader mirrors.
+    Reproject {
+        mode: insta360::ViewMode,
+        yaw: f32,
+        pitch: f32,
+        roll: f32,
+        fov_deg: f32,
+        /// The lens calibration half-angle in degrees (the distortion control).
+        max_angle_deg: f32,
+        /// The canvas a view reprojects into (every mode but the equirect one); `0` in either
+        /// half keeps the working size.
+        out_w: u32,
+        out_h: u32,
+        /// The stabilization correction: the reference the clip's flags built from its gyro
+        /// track minus the live one, applied as the outermost turn of the view. `None` when
+        /// no flag asks for one.
+        stab: Option<[f32; 4]>,
+        /// The stabilization zoom: the crop that hides the shake the correction leaves
+        /// (`1.0` — no crop).
+        zoom: f32,
+        /// The source is an equirect panorama (a baked master) rather than the fused
+        /// dual-fisheye working image: the warp samples it by longitude and latitude.
+        src_equirect: bool,
+        /// The seam treatment the clip's stitch type asks of the live reproject: how wide
+        /// the two lenses' overlap band dissolves.
+        seam: insta360::SeamMode,
     },
 }
 
@@ -714,6 +746,9 @@ impl FxOp {
                     && fin(ht)
                     && fin(&[*va, *vmid, *vround, *vfeather, *aspect])
             }
+            FxOp::Reproject { yaw, pitch, roll, fov_deg, max_angle_deg, stab, .. } => {
+                fin(&[*yaw, *pitch, *roll, *fov_deg, *max_angle_deg]) && stab.is_none_or(|q| q.iter().all(|v| v.is_finite()))
+            }
         }
     }
 
@@ -1123,8 +1158,82 @@ impl FxOp {
                     dec(v)
                 });
             }
+            FxOp::Reproject { mode, yaw, pitch, roll, fov_deg, max_angle_deg, out_w, out_h, stab, zoom, src_equirect, seam } => {
+                let pose = insta360::ViewPose {
+                    mode: *mode,
+                    yaw: *yaw,
+                    pitch: *pitch,
+                    roll: *roll,
+                    fov_deg: *fov_deg,
+                    max_angle_deg: *max_angle_deg,
+                    out_w: *out_w,
+                    out_h: *out_h,
+                    stab: *stab,
+                    zoom: *zoom,
+                    src_equirect: *src_equirect,
+                    seam: *seam,
+                };
+                let (ow, oh) = (*out_w as usize, *out_h as usize);
+                if !matches!(mode, insta360::ViewMode::Equirect) && ow > 0 && oh > 0 && (img.w, img.h) != (ow, oh) {
+                    *img = reproject_to(img, &pose, (ow, oh));
+                } else {
+                    reproject(img, &pose);
+                }
+            }
         }
     }
+}
+
+/// The source picture re-sampled through `pose`: every output pixel samples
+/// [`insta360::fused_uv_blend`]'s seam-feathered pair of points of the source — the fused
+/// dual-fisheye working image, or the equirect panorama of a baked master — bilinear,
+/// clamped to the frame, the two lenses' samples mixed across their overlap (the CPU
+/// reference of [`FxOp::Reproject`]; the shader mirrors this).
+pub(crate) fn reproject(img: &mut Image, pose: &insta360::ViewPose) {
+    let (w, h) = (img.w, img.h);
+    let (wf, hf) = (w as f32, h as f32);
+    let src = img.clone();
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let px = sample_reprojected(&src, (x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf, wf, hf, pose);
+            row[x * 4..x * 4 + 4].copy_from_slice(&px);
+        }
+    });
+}
+
+/// The same re-sample into a canvas of another size: `src` (the source picture, or the working
+/// image at its proportions) becomes an `out`-sized picture of the view. The view's fractions
+/// come from the canvas, the sampling from `src`, so any canvas works — the output size of a
+/// Flat view.
+pub(crate) fn reproject_to(src: &Image, pose: &insta360::ViewPose, out: (usize, usize)) -> Image {
+    let (tw, th) = out;
+    let (sw, sh) = (src.w.max(1) as f32, src.h.max(1) as f32);
+    let mut img = Image::new(tw, th);
+    img.px.par_chunks_mut(tw * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..tw {
+            let px = sample_reprojected(src, (x as f32 + 0.5) / tw.max(1) as f32, (y as f32 + 0.5) / th.max(1) as f32, sw, sh, pose);
+            row[x * 4..x * 4 + 4].copy_from_slice(&px);
+        }
+    });
+    img
+}
+
+/// One output pixel of the reproject: the seam-feathered sample. Outside the lenses'
+/// overlap a pixel takes the one lens that sees it alone; across the overlap — Studio's
+/// feather at the seam instead of the hard lens switch — the two lenses' own bilinear
+/// samples mix by the front weight ([`insta360::fused_uv_blend`]).
+fn sample_reprojected(src: &Image, u: f32, v: f32, sw: f32, sh: f32, pose: &insta360::ViewPose) -> [f32; 4] {
+    let (front, rear, t) = insta360::fused_uv_blend(u, v, sw, sh, pose);
+    if t >= 0.999 {
+        return src.sample_bilinear_clamped(front.0, front.1);
+    }
+    if t <= 0.001 {
+        return src.sample_bilinear_clamped(rear.0, rear.1);
+    }
+    let a = src.sample_bilinear_clamped(front.0, front.1);
+    let b = src.sample_bilinear_clamped(rear.0, rear.1);
+    let k = 1.0 - t;
+    [a[0] * t + b[0] * k, a[1] * t + b[1] * k, a[2] * t + b[2] * k, a[3] * t + b[3] * k]
 }
 
 /// Horizontal scale of the Color Grading vignette's coordinates for a Roundness of `vround`

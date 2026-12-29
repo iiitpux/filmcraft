@@ -55,6 +55,7 @@ const OP_BOKEH_BOOST: u32 = 33u;
 const OP_BOKEH: u32 = 34u;
 const OP_BOKEH_UP: u32 = 35u;
 const OP_THREE_WAY: u32 = 36u;
+const OP_REPROJECT: u32 = 37u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
@@ -645,6 +646,110 @@ fn lumetri_op(c: vec3<f32>, p: vec2<i32>) -> vec3<f32> {
     return dec(v);
 }
 
+// ---- Insta360 reprojection: the source layout of `filmcraft_media::insta360` (flat /
+// equirect / planet rays, the pose rotation, the equidistant mapping into the two circles —
+// or, on an equirect source, the picture's own longitude and latitude — and the seam's
+// feather across the lenses' overlap), mirroring `insta360::fused_uv_blend` operation by
+// operation.
+
+const DEG: f32 = 0.017453292519943295;
+
+// The sphere direction a pixel looks along — the CPU's `pixel_ray`: i1.x = the view mode's id
+// (0 flat, 1 equirect, 2 tiny planet, 3 crystal ball — `ViewMode::shader_id`);
+// p0 = (yaw, pitch, roll, fov) in degrees; p1.x = the lens calibration half-angle in
+// degrees (the distortion control), clamped as the CPU's; p1.y = 1 when the source is an
+// equirect panorama (a baked master) rather than the fused dual-fisheye working image;
+// p1.z = the stabilization zoom (1.0 — no crop); p1.w = the seam band's width multiplier
+// — the clip's stitch type's dissolve (`SeamMode::band`, 1.0 for the template);
+// p2 = the stabilization correction quaternion (w, x, y, z), all-zero for none. The
+// circles live in the working image's own pixels and the source draw maps the source
+// frame onto the working image, so the canvas may be any size.
+fn view_dir(pc: vec2<f32>) -> vec3<f32> {
+    let s = size();
+    let w = f32(s.x);
+    let h = f32(s.y);
+    // the stabilization zoom: the pixel's own ray cone narrows about the frame centre,
+    // u' = 0.5 + (u − 0.5)/zoom — the crop that hides the shake the correction leaves,
+    // applied before the mode branch so every projection pays it the same
+    let zu = max(u.p1.z, 1e-4);
+    let uu = 0.5 + (pc.x / w - 0.5) / zu;
+    let vv = 0.5 + (pc.y / h - 0.5) / zu;
+    var dir: vec3<f32>;
+    if u.i1.x == 1u {
+        // equirect: longitude 2π(u − ¼), latitude 90° − 180°v
+        let lon = 6.283185307179586 * (uu - 0.25);
+        let lat = (0.5 - vv) * 3.141592653589793;
+        let sl = sin(lon); let cl = cos(lon);
+        let sp = sin(lat); let cp = cos(lat);
+        dir = vec3(sl * cp, sp, cl * cp);
+    } else if u.i1.x >= 2u {
+        // planet views: the pixel's distance from the canvas centre, in half-heights, is
+        // the angle from the sphere's up axis (a tiny planet's centre-to-rim span is the
+        // field of view, a crystal ball's twice it), and its column the azimuth around it
+        let rx = (2.0 * uu - 1.0) * (w / h);
+        let ry = 2.0 * vv - 1.0;
+        let rr = min(sqrt(rx * rx + ry * ry), 1.0);
+        let span = min(u.p0.w * select(1.0, 2.0, u.i1.x == 3u), 180.0) * DEG;
+        let th = rr * span;
+        let phi = 6.283185307179586 * (uu - 0.25);
+        let st = sin(th); let ct = cos(th);
+        let sp2 = sin(phi); let cp2 = cos(phi);
+        dir = vec3(st * sp2, ct, st * cp2);
+    } else {
+        // flat perspective ray out of the front lens, vertical fov p0.w
+        let tan_v = tan(0.5 * u.p0.w * DEG);
+        let tan_h = tan_v * (w / h);
+        let x = (2.0 * uu - 1.0) * tan_h;
+        let y = (1.0 - 2.0 * vv) * tan_v;
+        let len = sqrt(x * x + y * y + 1.0);
+        dir = vec3(x / len, y / len, 1.0 / len);
+    }
+    // the pose: roll, then pitch, then yaw
+    let sr = sin(u.p0.z * DEG); let cr = cos(u.p0.z * DEG);
+    dir = vec3(dir.x * cr - dir.y * sr, dir.x * sr + dir.y * cr, dir.z);
+    let sp2 = sin(u.p0.y * DEG); let cp2 = cos(u.p0.y * DEG);
+    dir = vec3(dir.x, dir.y * cp2 + dir.z * sp2, dir.z * cp2 - dir.y * sp2);
+    let sy = sin(u.p0.x * DEG); let cy = cos(u.p0.x * DEG);
+    dir = vec3(dir.x * cy + dir.z * sy, dir.y, dir.z * cy - dir.x * sy);
+    // the stabilization correction: the outermost turn of the view, after the Euler pose
+    let qw = u.p2.x; let qx = u.p2.y; let qy = u.p2.z; let qz = u.p2.w;
+    if qw * qw + qx * qx + qy * qy + qz * qz > 0.0 {
+        let xx = qy * dir.z - qz * dir.y;
+        let yy = qz * dir.x - qx * dir.z;
+        let zz = qx * dir.y - qy * dir.x;
+        let wx = qy * zz - qz * yy;
+        let wy = qz * xx - qx * zz;
+        let wz = qx * yy - qy * xx;
+        dir = vec3(dir.x + 2.0 * (qw * xx + wx), dir.y + 2.0 * (qw * yy + wy), dir.z + 2.0 * (qw * zz + wz));
+    }
+    return dir;
+}
+
+// The equidistant mapping of a ray into one lens's circle of the fused working image — the
+// CPU's `circle_uv`: the front lens's circle on the frame's left, the rear one's on the
+// right, both of radius h / 2.
+fn lens_uv(dir: vec3<f32>, front: bool, h: f32, max: f32) -> vec2<f32> {
+    let cx = select(1.5 * h, 0.5 * h, front);
+    let lx = select(-dir.x, dir.x, front);
+    let theta = acos(clamp(select(-dir.z, dir.z, front), -1.0, 1.0));
+    let rr = theta / max;
+    let phi = atan2(lx, dir.y);
+    return vec2(cx + 0.5 * h * rr * sin(phi), 0.5 * h * (1.0 - rr * cos(phi)));
+}
+
+// How much of the picture the front lens owns at a ray's z — the CPU's `fused_uv_blend`'s
+// weight. The two 190° lenses overlap at the seam and Insta360 Studio feathers the switch
+// across the whole overlap instead of cutting at z = 0: 1 where the front lens alone sees
+// the ray, 0 where the rear alone does, a smoothstep between (the same curve WGSL's
+// `smoothstep` is, so the two seams match). The band's width is the clip's stitch type's
+// (`k` = p1.w, `SeamMode::band`): the template the calibration overlap itself, each
+// better stitch a wider dissolve.
+fn seam_weight(z: f32, max: f32, k: f32) -> f32 {
+    let e0 = cos(max) * k;
+    let t = clamp((z - e0) / (-2.0 * e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 // One output pixel of every op but the running-sum box blur.
 fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
     let s = size();
@@ -653,6 +758,39 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
         return bokeh(op, p);
     }
     switch op {
+        case OP_REPROJECT: {
+            let s2 = size();
+            let w2 = f32(s2.x);
+            let h2 = f32(s2.y);
+            let dir = view_dir(pc);
+            if u.p1.y > 0.5 {
+                // an equirect source (a baked master): the direction's own longitude and
+                // latitude name the pixel — the inverse of the equirect ray above, the
+                // longitude wrapping at the seam as the ray's does
+                let lon = atan2(dir.x, dir.z);
+                let lat = asin(clamp(dir.y, -1.0, 1.0));
+                let su = fract(lon / 6.283185307179586 + 0.25);
+                let sv = 0.5 - lat / 3.141592653589793;
+                return sample_clamped(su * w2, sv * h2);
+            }
+            // the lens that sees it, equidistant into its circle — and the seam's feather:
+            // across the lenses' overlap the pixel mixes both lenses' own samples instead
+            // of cutting at z = 0 (the CPU's `sample_reprojected` mirrors this)
+            let band = max(u.p1.w, 0.01);
+            let max = clamp(u.p1.x, 50.0, 120.0) * DEG;
+            let t = seam_weight(dir.z, max, band);
+            if t >= 0.999 {
+                let a = lens_uv(dir, true, h2, max);
+                return sample_clamped(a.x, a.y);
+            }
+            if t <= 0.001 {
+                let b = lens_uv(dir, false, h2, max);
+                return sample_clamped(b.x, b.y);
+            }
+            let a = lens_uv(dir, true, h2, max);
+            let b = lens_uv(dir, false, h2, max);
+            return mix(sample_clamped(b.x, b.y), sample_clamped(a.x, a.y), t);
+        }
         case OP_INVERT_ALPHA: {
             let o = ld(p);
             let a = o.a;

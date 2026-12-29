@@ -762,3 +762,440 @@ fn in_between_frames_stay_inside_the_source_range() {
         }
     }
 }
+
+// ── Insta360 dual fisheye: the view a recording is reprojected through ────────────────────────
+
+/// A fused dual-fisheye recording as a source: the front lens' half in one colour, the rear
+/// lens' half in another — the layout [`insta360::fused_uv`](filmcraft_media::insta360::fused_uv)
+/// samples (the front lens first). With `vary`, the front half's red follows the requested time,
+/// stepping through eight frames, so a frame can be checked against the time it was asked for.
+struct FusedSource {
+    info: filmcraft_media::MediaInfo,
+    front: [u8; 4],
+    rear: [u8; 4],
+    vary: bool,
+    calls: std::sync::atomic::AtomicU32,
+}
+
+impl FusedSource {
+    fn new(front: [u8; 4], rear: [u8; 4], vary: bool) -> Self {
+        let rate = FrameRate::FPS_24;
+        let info = filmcraft_media::MediaInfo {
+            name: "VID_20260730_084643_00_001.insv".into(),
+            kind: filmcraft_media::MediaKind::Movie,
+            duration: rate.tick_of(48),
+            video: Some(filmcraft_media::VideoStreamInfo {
+                width: 64,
+                height: 32,
+                frame_rate: rate,
+                par: (1, 1),
+                codec: "insv".into(),
+                pixel_format: "rgba".into(),
+                color: filmcraft_color::ColorInfo::SRGB_FULL,
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
+            }),
+            audio_streams: Vec::new(),
+            container: "INSV".into(),
+            start_timecode: None,
+            drop_frame_timecode: false,
+            file_size: None,
+        };
+        Self { info, front, rear, vary, calls: std::sync::atomic::AtomicU32::new(0) }
+    }
+
+    /// The front half's red at media time `t`: eight stepping frames, so any frame the warp
+    /// lands on names its time.
+    fn front_red(&self, t: Tick) -> u8 {
+        let idx = self.info.frame_rate().frame_at(t.max(Tick::ZERO));
+        ((idx.max(0) % 8) as f32 / 7.0 * 255.0) as u8
+    }
+}
+
+impl MediaSource for FusedSource {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.info
+    }
+    fn video_frame(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let v = self.info.video.as_ref().unwrap();
+        let (w, h) = (v.width as usize, v.height as usize);
+        let front = if self.vary { [self.front_red(req.time), 0, 0, 255] } else { self.front };
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let half = if x < w / 2 { front } else { self.rear };
+                px[(y * w + x) * 4..][..4].copy_from_slice(&half);
+            }
+        }
+        Ok(Arc::new(filmcraft_frame::VideoFrame::rgba8(v.width, v.height, px)))
+    }
+    fn audio(&self, _start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        Ok(filmcraft_frame::AudioBuffer::silence(sample_rate, 2, frames))
+    }
+}
+
+/// A 360 recording's session: one fused 64×32 source as the only item, and a sequence the size
+/// of its picture — placement is the identity, so every output pixel is a warp pixel. Also hands
+/// out the source itself, to watch it across renders.
+fn fused_setup(vary: bool) -> (Project, ItemId, ItemId, SourceMap, Arc<FusedSource>) {
+    let mut p = Project::new("r360");
+    let fused = Arc::new(FusedSource::new([255, 0, 0, 255], [0, 0, 255, 255], vary));
+    let info = fused.info().clone();
+    let id = p.add_item(
+        "fused360",
+        Label::Iris,
+        ItemKind::Media(Box::new(MediaClip {
+            media: MediaRef::File { path: "VID_20260730_084643_00_001.insv".into() },
+            info,
+            interpret: Default::default(),
+            mark_in: None,
+            mark_out: None,
+            markers: vec![],
+            offline: false,
+            proxy: None,
+            proxy_made_from: None,
+            identity: None,
+            last_read: None,
+        })),
+        None,
+    );
+    let seq = p.new_sequence("s", SequenceSettings { width: 64, height: 32, frame_rate: FrameRate::FPS_24, ..Default::default() }, 1, 1, None);
+    let mut map = SourceMap::default();
+    map.0.insert(id, fused.clone());
+    (p, id, seq, map, fused)
+}
+
+/// The linear light an sRGB code value shows: the canvas holds linear, the source's halves are
+/// coded sRGB.
+fn lin(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// The frame matches the pose: straight ahead the view looks out of the front lens — the fused
+/// picture's red half — and yawed 180° out of the rear one (the blue half).
+#[test]
+fn a_360_recording_reprojects_through_its_pose() {
+    let (mut p, id, seq, map, _) = fused_setup(false);
+    place(&mut p, seq, 0, id, 0, 48);
+    let set_pose = |p: &mut Project, pose: filmcraft_media::insta360::ViewPose| {
+        p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View { pose });
+    };
+    set_pose(&mut p, Default::default());
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    assert_eq!((img.w, img.h), (64, 32));
+    let c = img.get(32, 16);
+    assert!(c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1, "the camera ahead sees the front lens: {c:?}");
+
+    set_pose(&mut p, filmcraft_media::insta360::ViewPose { yaw: 180.0, ..Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "yawed 180° it sees the rear lens: {c:?}");
+}
+
+/// A pose change reaches the next frame without rebuilding the source: the pose is read from the
+/// item's interpretation at render time, and the one source instance hands out the same fused
+/// picture throughout — never opened or fused again.
+#[test]
+fn a_pose_change_needs_no_rebuilt_source() {
+    let (mut p, id, seq, map, fused) = fused_setup(false);
+    place(&mut p, seq, 0, id, 0, 48);
+    let shared: SharedSource = map.0.get(&id).unwrap().clone();
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View { pose: Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    assert!(img.get(32, 16)[0] > 0.9, "the default pose sees the front lens");
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 =
+        Some(filmcraft_media::insta360::Insta360View { pose: filmcraft_media::insta360::ViewPose { yaw: 180.0, ..Default::default() } });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    assert!(img.get(32, 16)[2] > 0.9, "the new pose reaches the next frame");
+    assert!(Arc::ptr_eq(&shared, map.0.get(&id).unwrap()), "the source was never rebuilt");
+    assert_eq!(fused.calls.load(std::sync::atomic::Ordering::Relaxed), 2, "each render asked the one source once");
+}
+
+/// Seeking does not deadlock and does not stick: every time asked for, in whatever order, comes
+/// back its own frame — the front half's colour names the frame's time.
+#[test]
+fn seeking_a_360_recording_shows_the_frame_asked_for() {
+    let (mut p, id, seq, map, _) = fused_setup(true);
+    place(&mut p, seq, 0, id, 0, 48);
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View { pose: Default::default() });
+    let rate = FrameRate::FPS_24;
+    // out of order: a scrubber jumps about, and every landing shows its own frame
+    for f in [5i64, 0, 8, 2, 7, 2] {
+        let img = render_sequence(&p, seq, rate.tick_of(f), RenderOptions::default(), &map);
+        let want = lin(((f % 8) as f32 / 7.0 * 255.0) as u8);
+        let c = img.get(32, 16);
+        assert!((c[0] - want).abs() < 0.01 && c[1] < 0.01 && c[2] < 0.01, "frame {f}: got {c:?}, want red {want}");
+    }
+}
+
+// ── The baked master: a Flat view over an equirect picture ──────────────────────────────────────
+
+/// An equirect master as a source: the baked 64×32 panorama whose longitude quarters are
+/// coloured — the front column (u ¼) red, the right (u ½) green, the back (u ¾) blue, the
+/// seam's left yellow — the picture the warp samples a baked master through.
+struct BandedSource {
+    info: filmcraft_media::MediaInfo,
+}
+
+impl BandedSource {
+    fn new() -> Self {
+        // the fused tests' info: the same 64×32, 24 fps, two seconds
+        Self { info: FusedSource::new([0; 4], [0; 4], false).info }
+    }
+}
+
+impl MediaSource for BandedSource {
+    fn info(&self) -> &filmcraft_media::MediaInfo {
+        &self.info
+    }
+    fn video_frame(&self, _req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+        let v = self.info.video.as_ref().unwrap();
+        let (w, h) = (v.width as usize, v.height as usize);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                // the longitude quarters: front red, right green, back blue, the seam's left yellow
+                let c = if (w / 8..3 * w / 8).contains(&x) {
+                    [255, 0, 0, 255]
+                } else if (3 * w / 8..5 * w / 8).contains(&x) {
+                    [0, 255, 0, 255]
+                } else if (5 * w / 8..7 * w / 8).contains(&x) {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 255, 0, 255]
+                };
+                px[(y * w + x) * 4..][..4].copy_from_slice(&c);
+            }
+        }
+        Ok(Arc::new(filmcraft_frame::VideoFrame::rgba8(v.width, v.height, px)))
+    }
+    fn audio(&self, _start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+        Ok(filmcraft_frame::AudioBuffer::silence(sample_rate, 2, frames))
+    }
+}
+
+/// The master's session: one banded equirect source as the only item, a sequence the size of
+/// its picture, and the media view `import_baked` seeds — an equirect view over an equirect
+/// picture.
+fn banded_setup() -> (Project, ItemId, ItemId, SourceMap) {
+    let mut p = Project::new("b360");
+    let src = Arc::new(BandedSource::new());
+    let info = src.info().clone();
+    let id = p.add_item(
+        "bakedMaster",
+        Label::Iris,
+        ItemKind::Media(Box::new(MediaClip {
+            media: MediaRef::File { path: "master_equirect.mp4".into() },
+            info,
+            interpret: Default::default(),
+            mark_in: None,
+            mark_out: None,
+            markers: vec![],
+            offline: false,
+            proxy: None,
+            proxy_made_from: None,
+            identity: None,
+            last_read: None,
+        })),
+        None,
+    );
+    let seq = p.new_sequence("s", SequenceSettings { width: 64, height: 32, frame_rate: FrameRate::FPS_24, ..Default::default() }, 1, 1, None);
+    let mut map = SourceMap::default();
+    map.0.insert(id, src);
+    (p, id, seq, map)
+}
+
+/// The master's own view is the picture: an equirect view over an equirect source shows the
+/// panorama as it is — the front column (red) at u ¼ of the frame.
+#[test]
+fn an_equirect_master_shows_its_picture() {
+    let (mut p, id, seq, map) = banded_setup();
+    place(&mut p, seq, 0, id, 0, 48);
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View {
+        pose: filmcraft_media::insta360::ViewPose { mode: filmcraft_media::insta360::ViewMode::Equirect, src_equirect: true, ..Default::default() },
+    });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    let c = img.get(16, 16);
+    assert!(c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1, "the front column shows at u ¼: {c:?}");
+}
+
+/// A clip's Flat view over the master re-frames the baked picture: straight ahead it shows
+/// the panorama's front (red), yawed 180° its back (blue) — the clip's view sampling the
+/// equirect picture by longitude and latitude, the media's layout inherited onto it.
+#[test]
+fn a_flat_view_over_a_baked_master_reframes_the_picture() {
+    let (mut p, id, seq, map) = banded_setup();
+    let cid = place(&mut p, seq, 0, id, 0, 48);
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View {
+        pose: filmcraft_media::insta360::ViewPose { mode: filmcraft_media::insta360::ViewMode::Equirect, src_equirect: true, ..Default::default() },
+    });
+    let clip = p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap();
+    clip.insta360 = Some(filmcraft_project::Insta360Interpret::default());
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1, "straight ahead the Flat view shows the front: {c:?}");
+
+    let clip = p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap();
+    clip.insta360 =
+        Some(filmcraft_project::Insta360Interpret { yaw: filmcraft_project::Param::new(filmcraft_project::ParamValue::Float(180.0)), ..Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "yawed 180° it shows the back of the panorama: {c:?}");
+}
+
+// ── The clip's own view (phase 3): overrides the media's, keyed at clip time, resized output ────
+
+/// The clip's `insta360` replaces the media interpretation's: the same fused source, the clip
+/// reframed 180° behind the media's front-facing pose.
+#[test]
+fn a_clip_view_overrides_its_media_view() {
+    let (mut p, id, seq, map, _) = fused_setup(false);
+    let cid = place(&mut p, seq, 0, id, 0, 48);
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.insta360 = Some(filmcraft_media::insta360::Insta360View { pose: Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    assert!(img.get(32, 16)[0] > 0.9, "without a clip view the media's rules: front lens");
+
+    let clip = p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap();
+    clip.insta360 =
+        Some(filmcraft_project::Insta360Interpret { yaw: filmcraft_project::Param::new(filmcraft_project::ParamValue::Float(180.0)), ..Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "the clip's 180° view sees the rear lens: {c:?}");
+}
+
+/// Keyed clip angles are read at clip-relative time: the clip's first frame shows its t 0
+/// pose no matter where on the timeline it sits, and a second keyframe swings the view to the
+/// rear lens by its own clip time.
+#[test]
+fn a_clip_views_keyframes_read_at_clip_time() {
+    let (mut p, id, seq, map, _) = fused_setup(false);
+    let cid = place(&mut p, seq, 0, id, 12, 48);
+    let mut v = filmcraft_project::Insta360Interpret::default();
+    v.yaw.keyframes.push(filmcraft_project::Keyframe::new(Tick::ZERO, filmcraft_project::ParamValue::Float(0.0)));
+    v.yaw.keyframes.push(filmcraft_project::Keyframe::new(Tick(TICKS_PER_SECOND), filmcraft_project::ParamValue::Float(180.0)));
+    let clip = p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap();
+    let start = clip.start;
+    clip.insta360 = Some(v);
+
+    let img = render_sequence(&p, seq, start, RenderOptions::default(), &map);
+    assert!(img.get(32, 16)[0] > 0.9, "the clip's first frame shows its t 0 pose: front lens");
+    let img = render_sequence(&p, seq, start + Tick(TICKS_PER_SECOND), RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "one second into the clip the keyed yaw reaches 180°: {c:?}");
+}
+
+/// The Flat view's output size becomes the canvas the view is reprojected into (the CPU path):
+/// `reproject_to` draws into a canvas of its own, and the end-to-end render still composites at
+/// the sequence's size with the resized view's picture.
+#[test]
+fn an_output_size_resizes_the_flat_view() {
+    // a fused picture as pixels: the front (red) half left, the rear (blue) half right
+    let (w, h) = (64usize, 32usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _ in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(if x < w / 2 { &[1.0, 0.0, 0.0, 1.0][..] } else { &[0.0, 0.0, 1.0, 1.0][..] });
+        }
+    }
+    let src = Image { w, h, px };
+    let out = gpufx::reproject_to(&src, &insta360::ViewPose::default(), (128, 64));
+    assert_eq!((out.w, out.h), (128, 64), "the canvas is the output size");
+    let c = out.get(64, 32);
+    assert!(c[0] > 0.9 && c[2] < 0.1, "the resized canvas' centre sees the front lens: {c:?}");
+    let yaw180 = insta360::ViewPose { yaw: 180.0, ..Default::default() };
+    let out = gpufx::reproject_to(&src, &yaw180, (16, 8));
+    let c = out.get(8, 4);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "downsized and yawed: the rear lens {c:?}");
+
+    // end to end: the clip asks for a 128×64 Flat output; the sequence still composites 64×32
+    let (mut p, id, seq, map, _) = fused_setup(false);
+    let cid = place(&mut p, seq, 0, id, 0, 48);
+    let clip = p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap();
+    clip.insta360 = Some(filmcraft_project::Insta360Interpret { out_w: 128, out_h: 64, ..Default::default() });
+    let img = render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map);
+    assert_eq!((img.w, img.h), (64, 32), "the sequence size stands");
+    let c = img.get(32, 16);
+    assert!(c[0] > 0.9 && c[2] < 0.1, "the resized view's picture composites: {c:?}");
+}
+
+// ── Stabilization (phase 5): the clip's flags build a correction from the media's gyro track ──
+
+/// A yaw-ramp track at the storage rate: the camera pans 64°/s about its up, `n` samples
+/// long (the world's up is +Y, `t0` is 0 — the conventions [`fused_setup`]'s harness reads).
+fn yaw_ramp_track(n: usize, deg_per_s: f64) -> filmcraft_media::gyro::GyroTrack {
+    let dt = 0.01_f32;
+    filmcraft_media::gyro::GyroTrack::from_orientations(
+        [0.0, 1.0, 0.0],
+        dt,
+        0.0,
+        (0..n)
+            .map(|k| {
+                let q = filmcraft_media::gyro::quat_axis_angle([0.0, 1.0, 0.0], deg_per_s.to_radians() * f64::from(dt) * k as f64);
+                [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]
+            })
+            .collect(),
+    )
+}
+
+/// The clip's stabilization flags read the media's gyro track: Direction Lock holds the
+/// first frame's heading — at 1.875 s into a 64°/s pan (120° on) the body-relative view is
+/// welded to the camera and shows the front lens, while the locked view still shows the
+/// recording's first frame's direction, out of the rear lens.
+#[test]
+fn direction_lock_pins_the_view_to_the_recording_start() {
+    let (mut p, id, seq, map, _) = fused_setup(false);
+    let cid = place(&mut p, seq, 0, id, 0, 48);
+    p.item_mut(id).unwrap().as_media_mut().unwrap().interpret.gyro = Some(yaw_ramp_track(200, 64.0));
+    let t = FrameRate::FPS_24.tick_of(45);
+    let set = |p: &mut Project, v: filmcraft_project::Insta360Interpret| p.sequence_mut(seq).unwrap().video_tracks[0].item_mut(cid).unwrap().insta360 = Some(v);
+    set(&mut p, filmcraft_project::Insta360Interpret::default());
+    let img = render_sequence(&p, seq, t, RenderOptions::default(), &map);
+    assert!(img.get(32, 16)[0] > 0.9, "the unstabilized view is welded to the camera: front lens");
+
+    set(&mut p, filmcraft_project::Insta360Interpret { direction_lock: true, ..Default::default() });
+    let img = render_sequence(&p, seq, t, RenderOptions::default(), &map);
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "locked to the first frame's heading, the rear lens shows: {c:?}");
+}
+
+/// A roll correction turns the sample about the lens circle's centre — the stabilized frame
+/// differs from the unstabilized one by the shake's own roll: a view pitched 60° up samples
+/// 10 px off the front lens circle's centre, and the correction that cancels a +40° camera
+/// roll swings the sample across the front half's split into another colour.
+#[test]
+fn a_roll_correction_turns_the_sample_about_the_lens() {
+    // the fused picture: the front half split red (x < 20) and blue (x ≥ 20), the rear green
+    let (w, h) = (64usize, 32usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _ in 0..h {
+        for x in 0..w {
+            let c = if x < 20 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else if x < 32 {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0, 1.0]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    let src = Image { w, h, px };
+    let pose = insta360::ViewPose { pitch: 60.0, ..Default::default() };
+    let bare = gpufx::reproject_to(&src, &pose, (w, h));
+    let c = bare.get(32, 16);
+    assert!(c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1, "the body-relative view samples at phi 0: red {c:?}");
+
+    // the correction that cancels a +40° camera roll: the sample swings 40° about the
+    // circle's centre, across the split into the blue
+    let q = filmcraft_media::gyro::quat_axis_angle([0.0, 0.0, 1.0], -40.0_f64.to_radians());
+    let rolled = insta360::ViewPose { pitch: 60.0, stab: Some([q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]), ..Default::default() };
+    let img = gpufx::reproject_to(&src, &rolled, (w, h));
+    let c = img.get(32, 16);
+    assert!(c[2] > 0.9 && c[0] < 0.1, "the rolled correction swings the sample into the blue: {c:?}");
+}

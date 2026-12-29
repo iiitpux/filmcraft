@@ -472,7 +472,8 @@ impl MonitorView {
 }
 
 /// A monitor's transient view state: the zoom and pan of its picture, the In/Out drag in
-/// progress and the Source drag tool. Never saved (`MonitorView` keeps the saved fields).
+/// progress, the Source drag tool and the 360 view tool. Never saved (`MonitorView` keeps the
+/// saved fields).
 #[derive(Clone, Debug, Default)]
 pub struct MonitorRuntime {
     pub(crate) last_picture: Option<(i64, u64)>,
@@ -483,11 +484,17 @@ pub struct MonitorRuntime {
     pub range: Option<RangeDraft>,
     /// The Source monitor's drag tool.
     pub drag_tool: crate::panels::source_drag::SourceDragTool,
+    /// The Program monitor's 360 view tool: the drag that turns a 360 clip's camera while its
+    /// Flat view is the picture.
+    pub(crate) view360_tool: crate::panels::view360_tool::View360Tool,
     /// The Hand tool while the Hand tool is the active tool.
     pub hand_tool: Option<craft::ui::canvas::HandTool>,
     /// The marker whose menu is open on the ruler, and where the menu hangs: the strip reports the request in one
     /// pass only, and the menu shows each pass until it closes.
     pub marker_menu: Option<(u64, craft::ui::contract::overlay::Anchor)>,
+    /// The 360 view keyframe's clip time the strip's diamond row grabbed in a drag: the drag's
+    /// commit moves the keys at that time, as the lane's own delta reports it.
+    pub(crate) keyframe_drag: Option<i64>,
 }
 
 /// One connected display offered by Full Screen on Monitor.

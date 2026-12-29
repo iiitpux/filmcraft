@@ -824,6 +824,363 @@ fn gpu_effect_layers_match_cpu_plan() {
     }
 }
 
+/// The GPU's reprojection agrees with the CPU reference on both source layouts — the fused
+/// dual-fisheye circles and the equirect panorama of a baked master (the uniform's p1.y) — on
+/// a banded picture whose longitude quarters name what the centre pixel saw: straight ahead
+/// the front (red), yawed 180° the back (blue).
+#[test]
+fn gpu_reproject_matches_cpu_on_both_sources() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64usize, 32usize);
+    // the banded panorama: front red, right green, back blue, the seam's left yellow
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgba = if (w / 8..3 * w / 8).contains(&x) {
+                [1.0, 0.0, 0.0, 1.0]
+            } else if (3 * w / 8..5 * w / 8).contains(&x) {
+                [0.0, 1.0, 0.0, 1.0]
+            } else if (5 * w / 8..7 * w / 8).contains(&x) {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 1.0, 0.0, 1.0]
+            };
+            px.extend_from_slice(&rgba.map(half));
+        }
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    let centre = (h / 2) * w * 4 + (w / 2) * 4;
+    for src_equirect in [false, true] {
+        for (yaw, what) in [(0.0f32, [255u8, 0, 0]), (180.0, [0, 0, 255])] {
+            let op = FxOp::Reproject {
+                mode: filmcraft_media::insta360::ViewMode::Flat,
+                yaw,
+                pitch: 0.0,
+                roll: 0.0,
+                fov_deg: 90.0,
+                max_angle_deg: 95.0,
+                out_w: 0,
+                out_h: 0,
+                stab: None,
+                zoom: 1.0,
+                src_equirect,
+                seam: filmcraft_media::insta360::SeamMode::default(),
+            };
+            let plan = FramePlan::Layers {
+                width: w,
+                height: h,
+                layers: vec![PlanLayer {
+                    frame: frame.clone(),
+                    matrix: Affine::IDENTITY,
+                    opacity: 1.0,
+                    blend: Blend::Normal,
+                    fx: Some(Arc::new(LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] })),
+                    input: None,
+                }],
+            };
+            let cpu = execute_cpu(&plan).over_black_rgba8();
+            c.composite(&plan);
+            let (_, _, gpu) = c.read_output().expect("readback");
+            for (side, out) in [("cpu", cpu), ("gpu", gpu)] {
+                let p = &out[centre..centre + 3];
+                assert!(
+                    p.iter().zip(&what).all(|(got, want)| (*got as i32 - *want as i32).unsigned_abs() <= 8),
+                    "{side}, src_equirect {src_equirect}, yaw {yaw}: {p:?}, want {what:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The seam feathers: on a picture split down the middle between the two lens circles —
+/// the front circle's half red, the rear circle's half blue — a view aimed at the seam
+/// itself (yaw 90°, the X3's 94° calibration) renders the mix of both lenses' own samples
+/// instead of either alone: the hard lens switch's purple-free red would fail the lower
+/// bounds, and the CPU and the GPU agree on the feathered pixel.
+#[test]
+fn the_seam_feathers_between_the_lenses() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64usize, 32usize);
+    // the split picture: the front circle (x < w/2) red, the rear one (x >= w/2) blue
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgba = if x < w / 2 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+            px.extend_from_slice(&rgba.map(half));
+        }
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    let centre = (h / 2) * w * 4 + (w / 2) * 4;
+    let op = FxOp::Reproject {
+        mode: filmcraft_media::insta360::ViewMode::Flat,
+        yaw: 90.0,
+        pitch: 0.0,
+        roll: 0.0,
+        fov_deg: 90.0,
+        max_angle_deg: 94.0,
+        out_w: 0,
+        out_h: 0,
+        stab: None,
+        zoom: 1.0,
+        src_equirect: false,
+        seam: filmcraft_media::insta360::SeamMode::Template,
+    };
+    let plan = FramePlan::Layers {
+        width: w,
+        height: h,
+        layers: vec![PlanLayer {
+            frame: frame.clone(),
+            matrix: Affine::IDENTITY,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            fx: Some(Arc::new(LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] })),
+            input: None,
+        }],
+    };
+    let cpu = execute_cpu(&plan).over_black_rgba8();
+    c.composite(&plan);
+    let (_, _, gpu) = c.read_output().expect("readback");
+    for (side, out) in [("cpu", cpu), ("gpu", gpu)] {
+        let p = &out[centre..centre + 3];
+        // the seam's own pixel — and no pixel of an even-width frame lands exactly on the
+        // seam plane, this one's half-pixel-off-centre ray sitting a degree and a half past
+        // it, so the mix leans to the rear lens. What the feather promises is the front
+        // lens's red being unmistakably in it: the hard switch gave the rear alone here,
+        // no red at all, and the band's ends would give the full 255 of one lens.
+        assert!(p[0] > 60 && p[0] < 200 && p[1] < 30 && p[2] > 180, "{side}: {p:?}, want the purple mix");
+    }
+}
+
+/// The clip's stitch type changes the live seam: the same picture under a better stitch
+/// dissolves further — the front lens's red reaching further into the seam pixel — on the
+/// CPU and the GPU alike. This is the display answering the Bake panel's type switch.
+#[test]
+fn the_stitch_type_changes_the_seams_mix() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64usize, 32usize);
+    // the split picture: the front circle (x < w/2) red, the rear one (x >= w/2) blue
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgba = if x < w / 2 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+            px.extend_from_slice(&rgba.map(half));
+        }
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    let centre = (h / 2) * w * 4 + (w / 2) * 4;
+    let plan_with = |seam: filmcraft_media::insta360::SeamMode| {
+        let op = FxOp::Reproject {
+            mode: filmcraft_media::insta360::ViewMode::Flat,
+            yaw: 90.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_deg: 90.0,
+            max_angle_deg: 94.0,
+            out_w: 0,
+            out_h: 0,
+            stab: None,
+            zoom: 1.0,
+            src_equirect: false,
+            seam,
+        };
+        FramePlan::Layers {
+            width: w,
+            height: h,
+            layers: vec![PlanLayer {
+                frame: frame.clone(),
+                matrix: Affine::IDENTITY,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                fx: Some(Arc::new(LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] })),
+                input: None,
+            }],
+        }
+    };
+    let mut reds = [0u8; 2];
+    for (i, seam) in [filmcraft_media::insta360::SeamMode::Template, filmcraft_media::insta360::SeamMode::AiStitch].into_iter().enumerate() {
+        let plan = plan_with(seam);
+        let cpu = execute_cpu(&plan).over_black_rgba8();
+        c.composite(&plan);
+        let (_, _, gpu) = c.read_output().expect("readback");
+        for (side, out) in [(0usize, &cpu), (1, &gpu)] {
+            let p = &out[centre..centre + 3];
+            // the CPU and the GPU's own answer for this seam agree within the readback's
+            // tolerance — the shader mirrors the CPU's band operation by operation
+            let twin = if side == 0 { &gpu[centre..centre + 3] } else { &cpu[centre..centre + 3] };
+            for ch in 0..3 {
+                assert!((p[ch] as i32 - twin[ch] as i32).abs() <= 8, "{seam:?} side {side}: {p:?} vs {twin:?}");
+            }
+            if side == 0 {
+                reds[i] = p[0];
+            }
+        }
+    }
+    // the AI stitch's wider band carries the front lens further into the seam pixel
+    assert!(reds[1] > reds[0] + 20, "template red {}, ai red {}", reds[0], reds[1]);
+}
+
+/// The stabilization quaternion reaches the shader: with a real correction in `stab`, the GPU
+/// warp agrees with the CPU's and the picture actually moves. The old test ran `stab: None`
+/// only — the all-zero "no correction" branch — so the correction branch had no coverage.
+#[test]
+fn gpu_reproject_applies_the_stabilization_quaternion() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64usize, 32usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgba = if (w / 8..3 * w / 8).contains(&x) {
+                [1.0, 0.0, 0.0, 1.0]
+            } else if (3 * w / 8..5 * w / 8).contains(&x) {
+                [0.0, 1.0, 0.0, 1.0]
+            } else if (5 * w / 8..7 * w / 8).contains(&x) {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 1.0, 0.0, 1.0]
+            };
+            px.extend_from_slice(&rgba.map(half));
+        }
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    let centre = (h / 2) * w * 4 + (w / 2) * 4;
+    let plan_with = |stab: Option<[f32; 4]>| {
+        let op = FxOp::Reproject {
+            mode: filmcraft_media::insta360::ViewMode::Flat,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_deg: 90.0,
+            max_angle_deg: 95.0,
+            out_w: 0,
+            out_h: 0,
+            stab,
+            zoom: 1.0,
+            src_equirect: false,
+            seam: filmcraft_media::insta360::SeamMode::default(),
+        };
+        FramePlan::Layers {
+            width: w,
+            height: h,
+            layers: vec![PlanLayer {
+                frame: frame.clone(),
+                matrix: Affine::IDENTITY,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                fx: Some(Arc::new(LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] })),
+                input: None,
+            }],
+        }
+    };
+    // a 90° yaw rotation about the world up: the correction the stabilizer writes
+    let half = std::f32::consts::FRAC_PI_4;
+    let stab = [half.cos(), 0.0, half.sin(), 0.0];
+    let still = execute_cpu(&plan_with(None)).over_black_rgba8();
+    let moved = execute_cpu(&plan_with(Some(stab))).over_black_rgba8();
+    assert_ne!(&still[centre..centre + 3], &moved[centre..centre + 3], "the CPU's own centre moves under a correction");
+    c.composite(&plan_with(Some(stab)));
+    let (_, _, gpu) = c.read_output().expect("readback");
+    for i in (0..gpu.len().min(moved.len())).step_by(4) {
+        for k in 0..3 {
+            let (got, want) = (gpu[i + k] as i32, moved[i + k] as i32);
+            assert!((got - want).unsigned_abs() <= 8, "byte {}: gpu {got}, cpu {want}", i + k);
+        }
+    }
+}
+
+/// The stabilization zoom reaches the shader: the crop narrows every ray's cone about the
+/// frame centre, so the centre pixel samples the same source point as the unzoomed one
+/// (the crop is centred on it) while an off-centre pixel crosses a band edge, and the GPU
+/// warp of the zoomed plan agrees with the CPU's byte for byte.
+#[test]
+fn gpu_reproject_applies_the_stabilization_zoom() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64usize, 32usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for _y in 0..h {
+        for x in 0..w {
+            let rgba = if (w / 8..3 * w / 8).contains(&x) {
+                [1.0, 0.0, 0.0, 1.0]
+            } else if (3 * w / 8..5 * w / 8).contains(&x) {
+                [0.0, 1.0, 0.0, 1.0]
+            } else if (5 * w / 8..7 * w / 8).contains(&x) {
+                [0.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 1.0, 0.0, 1.0]
+            };
+            px.extend_from_slice(&rgba.map(half));
+        }
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px));
+    let centre = (h / 2) * w * 4 + (w / 2) * 4;
+    // a pixel whose source sample sits a band edge away: the equidistant mapping pulls
+    // output x = 3w/16 onto source ~7.5 (yellow) unzoomed and ~8.7 (red) zoomed, so the
+    // crop moves it across the red/green boundary at w/8 while the centre's does not
+    let edge = (h / 2) * w * 4 + (3 * w / 16) * 4;
+    let plan_with = |zoom: f32| {
+        let op = FxOp::Reproject {
+            mode: filmcraft_media::insta360::ViewMode::Flat,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_deg: 90.0,
+            max_angle_deg: 95.0,
+            out_w: 0,
+            out_h: 0,
+            stab: None,
+            zoom,
+            src_equirect: false,
+            seam: filmcraft_media::insta360::SeamMode::default(),
+        };
+        FramePlan::Layers {
+            width: w,
+            height: h,
+            layers: vec![PlanLayer {
+                frame: frame.clone(),
+                matrix: Affine::IDENTITY,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                fx: Some(Arc::new(LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] })),
+                input: None,
+            }],
+        }
+    };
+    let plain = execute_cpu(&plan_with(1.0)).over_black_rgba8();
+    let zoomed = execute_cpu(&plan_with(1.3)).over_black_rgba8();
+    for k in 0..3 {
+        let (got, want) = (plain[centre + k] as i32, zoomed[centre + k] as i32);
+        assert!((got - want).unsigned_abs() <= 4, "centre byte {}: zoom moved it, {got} vs {want}", centre + k);
+    }
+    assert_ne!(&plain[edge..edge + 3], &zoomed[edge..edge + 3], "the CPU's own off-centre pixel stands still under the crop");
+    c.composite(&plan_with(1.3));
+    let (_, _, gpu) = c.read_output().expect("readback");
+    for i in (0..gpu.len().min(zoomed.len())).step_by(4) {
+        for k in 0..3 {
+            let (got, want) = (gpu[i + k] as i32, zoomed[i + k] as i32);
+            assert!((got - want).unsigned_abs() <= 8, "byte {}: gpu {got}, cpu {want}", i + k);
+        }
+    }
+}
+
 /// Plans without effects never create working textures.
 #[test]
 fn plain_layers_skip_the_effect_stage() {

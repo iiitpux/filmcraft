@@ -48,6 +48,7 @@
 	Bars and Tone…	Полосы и тон…
 	Bin	Корзина
 	Bin From Selection	Корзина из выделения
+	Bitrate	Битрейт
 	Black Video…	Чёрное видео…
 	Blue	Синий
 	Bottom	По нижнему краю
@@ -100,6 +101,7 @@
 	Distribute Space Horizontally	Распределить интервалы по горизонтали
 	Distribute Space Vertically	Распределить интервалы по вертикали
 	Distribute Vertically	Распределить по вертикали
+	Dual fisheye	Двойной «рыбий глаз»
 	Duplicate	Дублировать
 	Dynamic Audio Waveforms	Динамические формы сигнала
 	Edit	Правка
@@ -1252,6 +1254,8 @@
 	29.97 fps Drop-Frame	29,97 кадр/с с пропуском кадров
 	29.97 fps Non Drop-Frame	29,97 кадр/с без пропуска кадров
 	35mm Prime	Объектив 35 мм
+	360 Video	360-видео
+	360 Video: two fisheye lenses. The Reframe panel sets the view.	360-видео: два объектива «рыбий глаз». Панель Reframe задаёт вид.
 	3D Roll	3D-прокрутка
 	3D Rotate	3D-поворот
 	3D Spin	3D-вращение
@@ -3770,3 +3774,126 @@
 	{added} added to the export queue	{added} добавлено в очередь экспорта
 	{added} added to the export queue, {skipped} skipped: {details}	{added} добавлено в очередь экспорта, {skipped} пропущено: {details}
 	bin must be a Project bin id, not {value}	Корзина должна быть идентификатором корзины проекта, а не {value}
+
+# Insta360 360° video: the Clip ▸ 360 Video menu, the Reframe panel, the monitor's 360 row.
+# Preset names that read as the alignment labels (Left/Right/Top) go under the "360 preset"
+# context; the camera's Roll, the View section and the stabilization's Advanced go under the
+# "360" context — every other 360 string is a plain row.
+# Clip ▸ 360 Video menu
+	360 View…	Вид 360…
+	360 View Preset	Пресет вида 360
+	360 Reorient…	Реориентация 360…
+	360 Reset	Сброс 360
+	360 Output Size…	Размер выхода 360…
+	360 Horizon Lock	Блокировка горизонта 360
+	360 Stabilization…	Стабилизация 360…
+	360 Distortion…	Дисторсия 360…
+	360 Add Keyframe	Добавить ключевой кадр 360
+	360 Remove Keyframe	Удалить ключевой кадр 360
+	360 Previous Keyframe	Предыдущий ключевой кадр 360
+	360 Next Keyframe	Следующий ключевой кадр 360
+	360 Clear Keyframes	Очистить ключевые кадры 360
+	360 Apply View to Whole Clip	Применить вид ко всему клипу 360
+	360 Copy Keyframe	Копировать ключевой кадр 360
+	360 Paste Keyframe	Вставить ключевой кадр 360
+	360 Move Keyframe	Переместить ключевой кадр 360
+	Bake 360…	Запечь 360…
+# The bake job's status-bar verb ("Baking <file>", the Stabilizing precedent)
+	Baking	Идёт запекание
+# The Reframe panel's and the monitor's 360 row: the view presets
+	Front	Вид спереди
+	Back	Вид сзади
+	FPV	FPV
+	Wide	Широкий
+	UltraWide	Ультраширокий
+	UltraWide+	Ультраширокий+
+	MaxView	Максимальный
+	Natural View	Естественный вид
+	Horizon Lock	Блокировка горизонта
+	Horizon Lock 360	Блокировка горизонта 360
+	Horizon Lock 45	Блокировка горизонта 45
+360 preset	Left	Вид слева
+360 preset	Right	Вид справа
+360 preset	Top	Вид сверху
+# Tiny Planet and Crystal Ball are also the viewfinder's mode labels; the plain row covers both
+# the preset chips (under the "360 preset" context, which falls back to plain) and the toggle.
+	Tiny Planet	Мини-планета
+	Crystal Ball	Хрустальный шар
+# The Reframe panel's sections, controls and hints
+	Reframe	Reframe
+	Viewfinder	Видоискатель
+	Flat	Плоский
+	360 view	Вид 360
+	Keyframes	Ключевые кадры
+	Reorient	Реориентация
+	View angles	Углы вида
+	FOV Control	Контроль угла обзора
+	Pan Angle	Угол панорамирования
+	Distortion Control	Контроль дисторсии
+	Set the view to the {name} preset	Установить вид по пресету «{name}»
+	Keyframes are hidden in the 360 view	Ключевые кадры скрыты в виде 360
+	Reset the view and the reorient; the output size, the lens calibration and the stabilization stay	Сбрасывает вид и реориентацию; размер выхода, калибровка объектива и стабилизация сохраняются
+	Select a 360 clip in the timeline to reframe it	Выберите 360-клип на таймлайне, чтобы изменить его вид
+	FlowState Stabilization	Стабилизация FlowState
+	Direction Lock	Блокировка направления
+	Tilt Recovery	Восстановление наклона
+	Jitter	Дрожание
+	0 in either half follows the fused frame's size	Ноль в любой из половин — размер берётся по склеенному кадру
+	Insta360 360° recording	Запись Insta360 360°
+# The phase-4 keyframe buttons in the Reframe panel and the monitor's 360 row, and the strip's keyframe lane
+	Copy Keyframe	Копировать ключевой кадр
+	Paste Keyframe	Вставить ключевой кадр
+	Clear Keyframes	Очистить ключевые кадры
+	Apply to Whole Clip	Применить ко всему клипу
+	Split View Data	Разделить данные вида
+	Copy the view keyframes at the playhead	Копирует ключевые кадры вида на плейхеде
+	Put the copied keyframes at the playhead	Ставит скопированные ключевые кадры на плейхед
+	Clear every view angle's keyframes; the clip goes back to its static view	Очищает ключевые кадры всех углов вида; клип возвращается к статичному виду
+	The view at the playhead becomes the clip's whole-clip view; the keys go	Вид на плейхеде становится видом всего клипа; ключи удаляются
+	Split the clip and its view data at the playhead	Разделяет клип и его данные вида на плейхеде
+	360 view keyframes	Ключевые кадры вида 360
+# The camera's Roll, the View section and the stabilization's Advanced, under the "360" context
+360	Roll	Крен
+360	View	Вид
+360	Advanced	Расширенная
+# The Reframe panel's Bake section (what «Bake 360…» writes) and its Clip ▸ menu entry; the
+# Color suite's own labels (Color, Exposure … Vibrance, Tint) reuse the Color Grading panel's rows
+	360 Bake Settings…	Настройки запекания 360…
+	Stitch Type	Тип сшивки
+	Template	Шаблон
+	Dynamic Stitch	Динамическая сшивка
+	AI Stitch	ИИ-сшивка
+	Black Point	Чёрная точка
+	Warmth	Теплота
+	Definition	Чёткость
+	ColorPlus	ColorPlus
+	ColorPlus Strength	Сила ColorPlus
+	Deflicker	Подавление мерцания
+	Defringe	Устранение цветной каёмки
+	Accessory	Аксессуар
+360	Bake	Запекание
+# The accessory picker's entries — the SDK's CameraAccessoryType values, under the "360" context
+360	Auto Detect	Автоопределение
+360	No Accessory	Без аксессуара
+360	Waterproof Case	Водонепроницаемый чехол
+360	ONE R Lens Guard	Защита объектива ONE R
+360	ONE R Lens Guard Pro	Защита объектива ONE R Pro
+360	ONE X2 Lens Guard	Защита объектива ONE X2
+360	ONE X2 Lens Guard Pro	Защита объектива ONE X2 Pro
+360	283° Panoramic Lens Guard Pro	Защита 283° панорамного объектива Pro
+360	Dive Case (Air)	Дайв-чехол (воздух)
+360	Dive Case (Water)	Дайв-чехол (вода)
+360	Invisible Dive Case (Air)	Невидимый дайв-чехол (воздух)
+360	Invisible Dive Case (Water)	Невидимый дайв-чехол (вода)
+360	Lens Guard A	Защита объектива A
+360	Lens Guard S	Защита объектива S
+360	Lens Guard A/S	Защита объектива A/S
+360	ONE X5 ND16	Фильтр ONE X5 ND16
+360	ONE X5 ND32	Фильтр ONE X5 ND32
+360	ONE X5 ND64	Фильтр ONE X5 ND64
+360	ONE R 283° Lens Guard Pro	Защита 283° объектива ONE R Pro
+360	FPV Lens Guard	Защита объектива FPV
+360	X4 AIR Dive Case (Air)	Дайв-чехол X4 AIR (воздух)
+360	X4 AIR Dive Case (Water)	Дайв-чехол X4 AIR (вода)
+360	X4 AIR ND Filter	Фильтр X4 AIR ND
+360	Undetermined	Не определён
